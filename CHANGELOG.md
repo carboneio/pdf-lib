@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.11.1
+
+  - Fixed PDF/A files written by another tool (LibreOffice, Word...) becoming invalid once loaded, modified and saved by pdf-lib. `load()` rewrites the `Producer` and `ModDate` of the Info dictionary, and the caller often sets `Creator` or `Producer` too, but the XMP kept the values of the source file, which PDF/A forbids (ISO 19005-1, 6.7.3). For example, a PDF/A-1b exported by LibreOffice after appending pages to it. When the XMP of a loaded file declares a supported PDF/A conformance (`1B`, `2B`, `2U`, `3B`, `3U`), the XMP is now rebuilt from the Info dictionary on save, like after `convertToPDFA()`: `pdfaid`, the OutputIntent and the foreign `rdf:Description` blocks (Factur-X, extension schemas...) are kept.
+  - Added `LoadOptions.managePDFAMetadata` (`true` by default). Set it to `false` to keep the XMP of the source file unchanged.
+  - The PDF/A XMP sync (on save after `convertToPDFA()` or the load of a PDF/A) now keeps the properties of the `dc`, `xmp` and `pdf` schemas that pdf-lib does not rebuild from the Info dictionary, such as `dc:publisher`, `dc:rights` or `dc:language`. They were dropped. Only the Info mirrors (`dc:title`, `dc:creator`, `dc:description`, `dc:format`, `xmp:CreatorTool`, the `xmp` dates, `pdf:Producer`, `pdf:Keywords`), `pdf:PDFVersion` and `pdfaid` are rebuilt.
+  - Fixed the XMP sync hanging on a malformed packet. Elements or `rdf:Description` left open made the search cost O(n²): a 1.2 MB packet took 2 seconds, it now takes 0.4 ms. A `rdf:Description` nested in a property no longer cuts the description that holds it. The packet is read once per save instead of twice, so a sync is 1.1x to 1.4x faster on the XMP written by LibreOffice or pdf-lib.
+  - Added `extractPreservedXmpDescriptions()`, which returns in one pass what `extractForeignXmpDescriptions()` and the new `extractUnmanagedOwnedXmpProperties()` return.
+
 ## v2.11.0
 
   - Update all dependencies to remove all vulnerabilities

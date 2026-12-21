@@ -4,6 +4,7 @@ import { unzlibSync } from 'fflate';
 import {
   buildPDFAMetadata,
   extractForeignXmpDescriptions,
+  extractUnmanagedOwnedXmpProperties,
   getDefaultSRGBProfile,
   mergeXmpExtensionFragments,
   parseConformance,
@@ -19,7 +20,10 @@ import {
   PDFString,
   rgb,
 } from '../../src/index';
-import { readCatalogPDFAConformance } from '../../src/api/pdfa/catalogMetadata';
+import {
+  readCatalogMetadataXml,
+  readCatalogPDFAConformance,
+} from '../../src/api/pdfa/catalogMetadata';
 
 const ttfFont = fs.readFileSync('assets/fonts/nunito/Nunito-Regular.ttf');
 const encryptedPdfBytes = fs.readFileSync('assets/pdfs/encrypted_new.pdf');
@@ -98,6 +102,123 @@ describe('buildPDFAMetadata', () => {
     expect(xml).toContain('xmlns:fx=');
     expect(xml).toContain('<fx:DocumentType>INVOICE</fx:DocumentType>');
     expect(xml.indexOf('pdfaid:part')).toBeLessThan(xml.indexOf('xmlns:fx='));
+  });
+});
+
+describe('extractUnmanagedOwnedXmpProperties', () => {
+  const packet = (body: string) =>
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">' +
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+    body +
+    '</rdf:RDF></x:xmpmeta>';
+
+  it('keeps the properties of owned schemas that are not mirrored from Info', () => {
+    const fragments = extractUnmanagedOwnedXmpProperties(
+      packet(
+        '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+          '<dc:format>application/pdf</dc:format>' +
+          '<dc:title><rdf:Alt><rdf:li xml:lang="x-default">T</rdf:li></rdf:Alt></dc:title>' +
+          '<dc:publisher><rdf:Bag><rdf:li>P</rdf:li></rdf:Bag></dc:publisher>' +
+          '<dc:language><rdf:Bag><rdf:li>fr-FR</rdf:li></rdf:Bag></dc:language>' +
+          '</rdf:Description>' +
+          '<rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/">' +
+          '<pdf:Producer>LO</pdf:Producer><pdf:PDFVersion>1.7</pdf:PDFVersion>' +
+          '</rdf:Description>' +
+          '<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">' +
+          '<pdfaid:part>1</pdfaid:part><pdfaid:amd>2005</pdfaid:amd>' +
+          '</rdf:Description>',
+      ),
+    );
+    expect(fragments).toEqual([
+      '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+        '<dc:publisher><rdf:Bag><rdf:li>P</rdf:li></rdf:Bag></dc:publisher>' +
+        '<dc:language><rdf:Bag><rdf:li>fr-FR</rdf:li></rdf:Bag></dc:language>' +
+        '</rdf:Description>',
+    ]);
+  });
+
+  it('matches owned schemas by namespace URI and reads attribute properties', () => {
+    const fragments = extractUnmanagedOwnedXmpProperties(
+      packet(
+        '<rdf:Description rdf:about="" xmlns:xap="http://ns.adobe.com/xap/1.0/" ' +
+          'xap:CreatorTool="Word" xap:Label="Draft"/>',
+      ),
+    );
+    expect(fragments).toEqual([
+      '<rdf:Description rdf:about="" xmlns:xap="http://ns.adobe.com/xap/1.0/">' +
+        '<xap:Label>Draft</xap:Label></rdf:Description>',
+    ]);
+  });
+
+  it('keeps the owned properties of a mixed description, not its foreign ones', () => {
+    const fragments = extractUnmanagedOwnedXmpProperties(
+      packet(
+        '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" ' +
+          'xmlns:fx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#">' +
+          '<dc:rights>R</dc:rights><fx:Version>1.0</fx:Version>' +
+          '</rdf:Description>',
+      ),
+    );
+    expect(fragments).toEqual([
+      '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+        '<dc:rights>R</dc:rights></rdf:Description>',
+    ]);
+  });
+
+  it('keeps a description that nests another description', () => {
+    const fragments = extractUnmanagedOwnedXmpProperties(
+      packet(
+        '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+          '<dc:source><rdf:Description><rdf:value>S</rdf:value></rdf:Description></dc:source>' +
+          '<dc:rights>R</dc:rights>' +
+          '</rdf:Description>',
+      ),
+    );
+    expect(fragments).toEqual([
+      '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+        '<dc:source><rdf:Description><rdf:value>S</rdf:value></rdf:Description></dc:source>' +
+        '<dc:rights>R</dc:rights></rdf:Description>',
+    ]);
+  });
+
+  it('stays linear on malformed packets', () => {
+    const unclosedProperties = packet(
+      '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+        '<dc:a>x'.repeat(50000) +
+        '</rdf:Description>',
+    );
+    const unclosedDescriptions = packet(
+      '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">x'.repeat(
+        50000,
+      ),
+    );
+    const unclosedQuotes = packet(
+      `<rdf:Description${" a:b='x".repeat(50000)}/>`,
+    );
+    for (const xml of [
+      unclosedProperties,
+      unclosedDescriptions,
+      unclosedQuotes,
+    ]) {
+      const start = Date.now();
+      extractUnmanagedOwnedXmpProperties(xml);
+      extractForeignXmpDescriptions(xml);
+      expect(Date.now() - start).toBeLessThan(200);
+    }
+  });
+
+  it('ignores strictly foreign descriptions and undeclared prefixes', () => {
+    expect(
+      extractUnmanagedOwnedXmpProperties(
+        packet(
+          '<rdf:Description rdf:about="" xmlns:custom="urn:example:custom#">' +
+            '<custom:Id>1</custom:Id></rdf:Description>' +
+            '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+            '<dc:source><other:Thing>1</other:Thing></dc:source>' +
+            '</rdf:Description>',
+        ),
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -513,5 +634,132 @@ describe('PDFDocument.convertToPDFA', () => {
       part: 3,
       level: 'U',
     });
+  });
+});
+
+describe('loading a PDF/A file written by another tool', () => {
+  const customDescription =
+    '<rdf:Description rdf:about="" xmlns:custom="urn:example:custom#">' +
+    '<custom:Id>42</custom:Id>' +
+    '</rdf:Description>';
+
+  // Same layout as the XMP LibreOffice writes: one rdf:Description per schema.
+  const buildExternalPDFA = async (
+    pdfaid = '<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">' +
+      '<pdfaid:part>1</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>' +
+      '</rdf:Description>\n',
+  ) => {
+    const pdfDoc = await PDFDocument.create({ updateMetadata: false });
+    pdfDoc.addPage([300, 200]);
+    pdfDoc.setCreator('Writer');
+    pdfDoc.setProducer('LibreOffice 26.2.7.1');
+    pdfDoc.setCreationDate(new Date('2026-12-21T15:00:00Z'));
+    pdfDoc.setModificationDate(new Date('2026-12-21T15:00:00Z'));
+    const xml =
+      '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>\n' +
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n' +
+      '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n' +
+      pdfaid +
+      '<rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/">' +
+      '<pdf:Producer>LibreOffice 26.2.7.1</pdf:Producer>' +
+      '</rdf:Description>\n' +
+      '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">' +
+      '<xmp:CreatorTool>Writer</xmp:CreatorTool>' +
+      '<xmp:CreateDate>2026-12-21T16:00:00+01:00</xmp:CreateDate>' +
+      '<xmp:ModifyDate>2026-12-21T16:00:00+01:00</xmp:ModifyDate>' +
+      '</rdf:Description>\n' +
+      '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+      '<dc:format>application/pdf</dc:format>' +
+      '<dc:publisher><rdf:Bag><rdf:li>Carbone &amp; Co</rdf:li></rdf:Bag></dc:publisher>' +
+      '</rdf:Description>\n' +
+      customDescription +
+      '\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end="w"?>';
+    const stream = pdfDoc.context.stream(xml, {
+      Type: 'Metadata',
+      Subtype: 'XML',
+    });
+    pdfDoc.catalog.set(PDFName.of('Metadata'), pdfDoc.context.register(stream));
+    return pdfDoc.save({ useObjectStreams: false });
+  };
+
+  const xmpDate = (date: Date) => `${date.toISOString().split('.')[0]}Z`;
+
+  it('rewrites the XMP from the Info dictionary on save', async () => {
+    const pdfDoc = await PDFDocument.load(await buildExternalPDFA());
+    const other = await PDFDocument.create();
+    other.addPage([300, 200]);
+    const pages = await pdfDoc.copyPages(other, other.getPageIndices());
+    pages.forEach((page) => pdfDoc.addPage(page));
+    pdfDoc.setCreator('Carbone v5');
+    pdfDoc.setProducer('Carbone v5');
+
+    const bytes = await pdfDoc.save();
+    const saved = await PDFDocument.load(bytes, { updateMetadata: false });
+    const xml = readCatalogMetadataXml(saved.catalog)!;
+
+    expect(saved.getCreator()).toBe('Carbone v5');
+    expect(saved.getProducer()).toBe('Carbone v5');
+    expect(xml).toContain('<xmp:CreatorTool>Carbone v5</xmp:CreatorTool>');
+    expect(xml).toContain('<pdf:Producer>Carbone v5</pdf:Producer>');
+    expect(xml).toContain(
+      `<xmp:ModifyDate>${xmpDate(saved.getModificationDate()!)}</xmp:ModifyDate>`,
+    );
+    expect(xml).toContain(
+      `<xmp:CreateDate>${xmpDate(saved.getCreationDate()!)}</xmp:CreateDate>`,
+    );
+    expect(xml).not.toContain('LibreOffice');
+    expect(xml).not.toContain('Writer');
+    expect(xml).toContain(customDescription);
+    expect(xml).toContain(
+      '<dc:publisher><rdf:Bag><rdf:li>Carbone &amp; Co</rdf:li></rdf:Bag></dc:publisher>',
+    );
+    expect(xml.match(/<dc:format>/g)).toHaveLength(1);
+    expect(readCatalogPDFAConformance(saved.catalog)).toEqual({
+      part: 1,
+      level: 'B',
+    });
+    expect(saved.getPageCount()).toBe(2);
+    expect(Buffer.from(bytes).toString('latin1')).not.toContain('/ObjStm');
+  });
+
+  it('reads pdfaid written as attributes', async () => {
+    const pdfDoc = await PDFDocument.load(
+      await buildExternalPDFA(
+        '<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" ' +
+          'pdfaid:part="2" pdfaid:conformance="B"/>\n',
+      ),
+    );
+    pdfDoc.setProducer('Carbone v5');
+    const saved = await PDFDocument.load(await pdfDoc.save());
+    const xml = readCatalogMetadataXml(saved.catalog)!;
+    expect(xml).toContain('<pdf:Producer>Carbone v5</pdf:Producer>');
+    expect(xml).toContain('<pdfaid:part>2</pdfaid:part>');
+  });
+
+  it('keeps the XMP unchanged with managePDFAMetadata: false', async () => {
+    const pdfDoc = await PDFDocument.load(await buildExternalPDFA(), {
+      managePDFAMetadata: false,
+    });
+    pdfDoc.setProducer('Carbone v5');
+    const saved = await PDFDocument.load(await pdfDoc.save());
+    const xml = readCatalogMetadataXml(saved.catalog)!;
+    expect(xml).toContain('<pdf:Producer>LibreOffice 26.2.7.1</pdf:Producer>');
+    expect(xml).not.toContain('Carbone v5');
+  });
+
+  it('keeps the XMP of a file that does not claim PDF/A', async () => {
+    const pdfDoc = await PDFDocument.load(await buildExternalPDFA(''));
+    pdfDoc.setProducer('Carbone v5');
+    const saved = await PDFDocument.load(await pdfDoc.save());
+    const xml = readCatalogMetadataXml(saved.catalog)!;
+    expect(xml).toContain('<pdf:Producer>LibreOffice 26.2.7.1</pdf:Producer>');
+    expect(xml).not.toContain('Carbone v5');
+  });
+
+  it('validates the option type', async () => {
+    const bytes = await buildExternalPDFA();
+    await expect(
+      PDFDocument.load(bytes, { managePDFAMetadata: 'yes' as any }),
+    ).rejects.toThrow(/managePDFAMetadata/);
   });
 });

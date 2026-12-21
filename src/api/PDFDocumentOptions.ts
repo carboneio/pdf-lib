@@ -44,6 +44,14 @@ export interface LoadOptions {
    */
   dedupeContent?: boolean;
   preserveXFA?: boolean;
+  /**
+   * When true (the default), a loaded document whose catalog XMP already
+   * declares a supported PDF/A conformance (`pdfaid`) is managed like after
+   * [[PDFDocument.convertToPDFA]]: on save, the XMP is rebuilt from the Info
+   * dictionary so both stay equivalent, as PDF/A requires. When false, the
+   * XMP is left as it was in the source file.
+   */
+  managePDFAMetadata?: boolean;
 }
 
 export interface CreateOptions {

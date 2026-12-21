@@ -91,7 +91,7 @@ import type { DocumentSnapshot } from './snapshot';
 import {
   ConvertToPDFAOptions,
   buildPDFAMetadata,
-  extractForeignXmpDescriptions,
+  extractPreservedXmpDescriptions,
   mergeXmpExtensionFragments,
   getDefaultSRGBProfile,
   parseConformance,
@@ -196,6 +196,7 @@ export default class PDFDocument {
       forIncrementalUpdate = false,
       dedupeContent = false,
       preserveXFA = false,
+      managePDFAMetadata = true,
     } = options;
 
     assertIs(pdf, 'pdf', ['string', ArrayBuffer, 'ArrayBufferView']);
@@ -205,6 +206,7 @@ export default class PDFDocument {
     assertIs(warnOnInvalidObjects, 'warnOnInvalidObjects', ['boolean']);
     assertIs(password, 'password', ['string', 'undefined']);
     assertIs(forIncrementalUpdate, 'forIncrementalUpdate', ['boolean']);
+    assertIs(managePDFAMetadata, 'managePDFAMetadata', ['boolean']);
 
     const bytes = toUint8Array(pdf);
     const context = await PDFParser.forBytesWithOptions(
@@ -243,6 +245,7 @@ export default class PDFDocument {
         dedupeContent,
         preserveXFA,
       );
+      if (managePDFAMetadata) pdfDoc.adoptExistingPDFAMetadata();
       if (forIncrementalUpdate) pdfDoc.takeSnapshot();
       return pdfDoc;
     } else {
@@ -253,6 +256,7 @@ export default class PDFDocument {
         dedupeContent,
         preserveXFA,
       );
+      if (managePDFAMetadata) pdfDoc.adoptExistingPDFAMetadata();
       if (forIncrementalUpdate) pdfDoc.takeSnapshot();
       return pdfDoc;
     }
@@ -289,7 +293,8 @@ export default class PDFDocument {
   private fontkit?: Fontkit;
   /**
    * When true, [[prepareForSave]] regenerates owned Info/`pdfaid` XMP.
-   * Set by [[convertToPDFA]]. Part/level itself lives only in catalog XMP.
+   * Set by [[convertToPDFA]], or by [[load]] when the source already declares
+   * PDF/A. Part/level itself lives only in catalog XMP.
    */
   private managePDFAMetadata = false;
   private pageCount: number | undefined;
@@ -359,6 +364,18 @@ export default class PDFDocument {
     if (!ignoreEncryption && this.isEncrypted) throw new EncryptedPDFError();
 
     if (updateMetadata) this.updateInfoDict();
+  }
+
+  /**
+   * A loaded file that already claims PDF/A (e.g. exported by LibreOffice)
+   * keeps claiming it after save, so its Info dictionary and XMP must stay
+   * equivalent even though [[convertToPDFA]] was never called.
+   */
+  private adoptExistingPDFAMetadata(): void {
+    if (this.isEncrypted) return;
+    if (readCatalogPDFAConformance(this.catalog) !== undefined) {
+      this.managePDFAMetadata = true;
+    }
   }
 
   private foreignObjectCopierFor(srcContext: PDFContext): PDFObjectCopier {
@@ -817,12 +834,16 @@ export default class PDFDocument {
    * > schemas). Pass one-shot extras via `options.extensions`; they are written
    * > into the initial packet and then preserved like any other foreign block.
    *
-   * > **Ownership contract.** After this method runs, pdf-lib owns the `dc`,
-   * > `xmp`, `pdf`, and `pdfaid` schemas. Add extra XMP with
-   * > `options.extensions` or by merging foreign `rdf:Description` elements
-   * > into the packet — those are preserved on sync. Hand-editing owned fields
-   * > in the XMP (e.g. `dc:title`) without going through the Info setters will
-   * > be overwritten.
+   * > **Ownership contract.** After this method runs, pdf-lib owns the
+   * > `pdfaid` schema and the properties mirrored from the Info dictionary
+   * > (`dc:title`, `dc:creator`, `dc:description`, `dc:format`,
+   * > `xmp:CreatorTool`, the `xmp` dates, `pdf:Producer`, `pdf:Keywords`, and
+   * > the stale-prone `pdf:PDFVersion`). Other properties of the `dc`, `xmp`
+   * > and `pdf` schemas (e.g. `dc:publisher`, `dc:rights`) are kept on sync.
+   * > Add extra XMP with `options.extensions` or by merging foreign
+   * > `rdf:Description` elements into the packet — those are preserved on
+   * > sync. Hand-editing owned fields in the XMP (e.g. `dc:title`) without
+   * > going through the Info setters will be overwritten.
    *
    * @param options The options to be used when converting the document.
    */
@@ -2304,10 +2325,13 @@ export default class PDFDocument {
     if (!conf) return;
 
     const existingXml = readCatalogMetadataXml(this.catalog);
-    const preserved = existingXml
-      ? extractForeignXmpDescriptions(existingXml)
-      : [];
-    const extensions = mergeXmpExtensionFragments(extraExtensions, preserved);
+    const { foreign, unmanagedOwned } = existingXml
+      ? extractPreservedXmpDescriptions(existingXml)
+      : { foreign: [], unmanagedOwned: [] };
+    const extensions = [
+      ...unmanagedOwned,
+      ...mergeXmpExtensionFragments(extraExtensions, foreign),
+    ];
 
     const metadataXML = buildPDFAMetadata({
       conformance: conf,
